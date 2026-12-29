@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    name: plugin + host tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - name: Plugin tests (spec + broker transport)
+        run: node --test test/
+      - name: Host tests (broker + idle gate)
+        run: python3 -m unittest discover -s test/host -p 'test_*.py' -v

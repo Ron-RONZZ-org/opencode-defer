@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""opencode-gate — is the opencode agent idle? (the gate deferred-run jobs wait for)
+
+Reads the opencode SQLite database read-only (no API token, no opencode process is asked) plus
+the kernel TCP table:
+
+  * a session is BUSY while ``time_busy > time_idle``;
+  * a busy session that wrote a message within ``--live-window`` seconds is a LIVE TURN; a busy
+    session silent for longer is stalled (a turn that died) and does not hold the gate shut;
+  * the gate is OPEN when there is no live turn and nothing anywhere was written for
+    ``--quiet`` seconds (``--quiet-attached`` while a client still holds one of the opencode
+    ports, so an idle attached client cannot hold the gate shut for ever).
+
+Exit status: 0 idle (go), 1 busy (wait), 2 error (unreadable database, bad usage).
+The output is one JSON object, on stdout, in every case.
+
+Settings come from flags, then the environment (OPENCODE_GATE_DB, OPENCODE_GATE_PORTS,
+OPENCODE_GATE_QUIET, OPENCODE_GATE_QUIET_ATTACHED, OPENCODE_GATE_LIVE_WINDOW), then
+/etc/deferred-run.conf (GATE_DB, GATE_PORTS, GATE_QUIET, GATE_QUIET_ATTACHED,
+GATE_LIVE_WINDOW), then the defaults below. The database defaults to
+``$XDG_DATA_HOME/opencode/opencode.db`` or ``~/.local/share/opencode/opencode.db``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+import sys
+import time
+from pathlib import Path
+
+DEFAULT_PORTS = "4096,4097"
+DEFAULT_QUIET = 120.0
+DEFAULT_QUIET_ATTACHED = 1800.0
+DEFAULT_LIVE_WINDOW = 600.0
+CONFIG_PATH = os.environ.get("DEFERRED_RUN_CONFIG", "/etc/deferred-run.conf")
+
+
+def load_config(path: str = CONFIG_PATH) -> dict[str, str]:
+    """Read KEY=value lines from the config file (missing file is fine)."""
+    values: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                values[key.strip()] = value.strip().strip('"')
+    except OSError:
+        pass
+    return values
+
+
+def _setting(cfg: dict[str, str], config_key: str, env_key: str, default: str) -> str:
+    if env_key in os.environ:
+        return os.environ[env_key]
+    return cfg.get(config_key, default)
+
+
+def default_db() -> str:
+    """$XDG_DATA_HOME/opencode/opencode.db, else ~/.local/share/opencode/opencode.db."""
+    data_home = os.environ.get("XDG_DATA_HOME") or os.path.join(Path.home(), ".local", "share")
+    return os.path.join(data_home, "opencode", "opencode.db")
+
+
+def established_clients(ports: set[int]) -> int:
+    """TCP sockets ESTABLISHED on a local port in ``ports`` (from /proc/net/tcp, tcp6)."""
+    count = 0
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table, encoding="ascii", errors="replace") as handle:
+                next(handle, None)  # header
+                for line in handle:
+                    fields = line.split()
+                    if len(fields) < 4 or fields[3] != "01":  # 01 = ESTABLISHED
+                        continue
+                    try:
+                        port = int(fields[1].rsplit(":", 1)[1], 16)
+                    except (IndexError, ValueError):
+                        continue
+                    if port in ports:
+                        count += 1
+        except OSError:
+            continue
+    return count
+
+
+def evaluate(
+    db_path: str,
+    ports: set[int],
+    quiet: float,
+    quiet_attached: float,
+    live_window: float,
+    now: float | None = None,
+) -> tuple[dict[str, object], int]:
+    """Return (verdict, exit code) for the opencode database at ``db_path``."""
+    now = time.time() if now is None else now
+    now_ms = int(now * 1000)
+    if not os.path.isfile(db_path):
+        return (
+            {"state": "unknown", "error": f"opencode database not found: {db_path}", "db": db_path},
+            2,
+        )
+    try:
+        # mode=ro: never write, and do not create the database if it is missing
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            last_message = {
+                row[0]: row[1]
+                for row in con.execute(
+                    "select session_id, max(time_created) from session_message group by session_id"
+                )
+            }
+            sessions = con.execute("select id, time_busy, time_idle from session_v2").fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        return (
+            {"state": "unknown", "error": f"cannot read {db_path}: {exc}", "db": db_path},
+            2,
+        )
+
+    live_turns = 0
+    stalled = 0
+    last_activity = 0
+    for session_id, busy_ms, idle_ms in sessions:
+        message_ms = last_message.get(session_id)
+        if busy_ms is not None and (idle_ms is None or busy_ms > idle_ms):
+            if message_ms is not None and now_ms - message_ms <= live_window * 1000:
+                live_turns += 1
+            else:
+                stalled += 1
+        for stamp in (idle_ms, message_ms):
+            if stamp is not None and stamp > last_activity:
+                last_activity = int(stamp)
+    quiet_s = 10**9 if last_activity == 0 else max(0, (now_ms - last_activity) // 1000)
+
+    clients = established_clients(ports)
+    quiet_needed = quiet_attached if clients > 0 else quiet
+    state = "idle" if (live_turns == 0 and quiet_s >= quiet_needed) else "busy"
+    verdict: dict[str, object] = {
+        "state": state,
+        "live_turns": live_turns,
+        "stalled": stalled,
+        "quiet_s": int(quiet_s),
+        "quiet_needed_s": int(quiet_needed),
+        "clients": clients,
+        "db": db_path,
+        "live_window_s": int(live_window),
+    }
+    return verdict, (0 if state == "idle" else 1)
+
+
+def _parse_ports(text: str) -> set[int]:
+    ports: set[int] = set()
+    for part in text.replace(":", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            ports.add(int(part))
+        except ValueError:
+            raise SystemExit(f"opencode-gate: bad port {part!r}") from None
+    return ports
+
+
+def _number(text: str, name: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise SystemExit(f"opencode-gate: {name} must be a number of seconds (got {text!r})") from None
+    if value < 0:
+        raise SystemExit(f"opencode-gate: {name} must not be negative")
+    return value
+
+
+def main(argv: list[str] | None = None) -> int:
+    cfg = load_config()
+    parser = argparse.ArgumentParser(
+        prog="opencode-gate",
+        description="Is the opencode agent idle? JSON verdict; exit 0 idle, 1 busy, 2 error.",
+    )
+    parser.add_argument("--db", default=_setting(cfg, "GATE_DB", "OPENCODE_GATE_DB", ""))
+    parser.add_argument(
+        "--ports", default=_setting(cfg, "GATE_PORTS", "OPENCODE_GATE_PORTS", DEFAULT_PORTS)
+    )
+    parser.add_argument(
+        "--quiet", default=_setting(cfg, "GATE_QUIET", "OPENCODE_GATE_QUIET", str(DEFAULT_QUIET))
+    )
+    parser.add_argument(
+        "--quiet-attached",
+        default=_setting(
+            cfg, "GATE_QUIET_ATTACHED", "OPENCODE_GATE_QUIET_ATTACHED", str(DEFAULT_QUIET_ATTACHED)
+        ),
+    )
+    parser.add_argument(
+        "--live-window",
+        default=_setting(
+            cfg, "GATE_LIVE_WINDOW", "OPENCODE_GATE_LIVE_WINDOW", str(DEFAULT_LIVE_WINDOW)
+        ),
+    )
+    parser.add_argument("--json", action="store_true", help="accepted for symmetry (output is JSON)")
+    args = parser.parse_args(argv)
+
+    db_path = args.db or default_db()
+    verdict, code = evaluate(
+        db_path=db_path,
+        ports=_parse_ports(args.ports),
+        quiet=_number(args.quiet, "--quiet"),
+        quiet_attached=_number(args.quiet_attached, "--quiet-attached"),
+        live_window=_number(args.live_window, "--live-window"),
+    )
+    print(json.dumps(verdict))
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

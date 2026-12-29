@@ -1,0 +1,59 @@
+name: Release (npm)
+
+# Publishes opencode-defer to npm on a version tag (v*), with provenance through npm's OIDC
+# trusted publishing (no NPM_TOKEN). One-time setup on npmjs.com: the package's
+# Settings → Trusted Publisher: repository Ron-RONZZ-org/opencode-defer, workflow
+# release.yml, environment npm.
+#
+# Release: bump package.json's version to X.Y.Z, commit, push the vX.Y.Z tag to Forgejo —
+# the push mirror carries it to GitHub and this workflow publishes.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+  id-token: write # OIDC: trusted publishing + provenance
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - run: node --test test/
+      - run: python3 -m unittest discover -s test/host -p 'test_*.py'
+
+  publish:
+    needs: test
+    runs-on: ubuntu-latest
+    environment: npm
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+          # no registry-url: it writes an .npmrc expecting NODE_AUTH_TOKEN, which shadows
+          # OIDC trusted publishing
+      - name: Upgrade npm (OIDC trusted publishing needs >= 11.5.1)
+        run: npm install -g npm@latest
+      - name: Verify tag matches the package version
+        run: |
+          pkg="$(node -p "require('./package.json').version")"
+          tag="${GITHUB_REF_NAME#v}"
+          if [ "$pkg" != "$tag" ]; then
+            echo "::error::tag v$tag does not match package.json version $pkg"
+            exit 1
+          fi
+      - name: Publish to npm (trusted publishing + provenance)
+        run: |
+          case "$GITHUB_REF_NAME" in
+            *-*) npm publish --provenance --access public --tag dev ;;
+            *)   npm publish --provenance --access public ;;
+          esac

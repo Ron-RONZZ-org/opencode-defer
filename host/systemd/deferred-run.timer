@@ -1,0 +1,10 @@
+[Unit]
+Description=Poll the deferred-run queue every 2 minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/2:00
+AccuracySec=30s
+Unit=deferred-run.service
+
+[Install]
+WantedBy=timers.target

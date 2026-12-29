@@ -1,0 +1,45 @@
+{
+  "name": "opencode-defer",
+  "version": "0.1.0",
+  "description": "OpenCode V2 plugin: defer host commands until the agent is idle (delayed, idle-gated execution).",
+  "type": "module",
+  "license": "GPL-2.0-or-later",
+  "main": "src/index.js",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "src",
+    "host",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "defer",
+    "delay",
+    "idle",
+    "schedule",
+    "host",
+    "plugin"
+  ],
+  "author": "Rong Martin-Siebler ZHOU",
+  "repository": {
+    "type": "git",
+    "url": "https://forgejo.ronzz.org/ronzz-org/opencode-defer"
+  },
+  "bugs": {
+    "url": "https://forgejo.ronzz.org/ronzz-org/opencode-defer/issues"
+  },
+  "homepage": "https://forgejo.ronzz.org/ronzz-org/opencode-defer",
+  "dependencies": {
+    "@opencode/plugin": "^2.5.1"
+  }
+}

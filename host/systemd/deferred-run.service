@@ -1,0 +1,8 @@
+[Unit]
+Description=Deferred host execution queue (poll ready jobs; see deferred-run)
+Documentation=https://forgejo.ronzz.org/ronzz-org/opencode-defer
+After=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/deferred-run poll

@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""deferred-run — run host commands once the opencode agent is idle (a small host-side queue).
+
+Jobs are JSON files under /var/lib/deferred-run/jobs. A timer (or cron, or `deferred-run
+daemon`) calls `deferred-run poll` every 2 minutes; each pending job whose `not_before` has
+passed is run when its gate is open:
+
+  idle   the opencode gate (opencode-gate): no live turn, quiet window reached
+  none   run as soon as `not_before` has passed
+
+This is for host work that would end or interrupt the opencode session (recreating the
+opencode container, restarting services): the job waits until the agent is idle, then runs.
+Jobs survive a reboot (they are files) and the command runs in its own session so a job that
+restarts the container the queue lives next to is not killed with it.
+
+Commands (with --json each prints exactly one JSON object on stdout):
+
+  deferred-run [--json] add --spec-stdin         add a job from a JSON spec on stdin
+  deferred-run [--json] list                     list jobs and their states
+  deferred-run [--json] show NAME [--lines N]    a job: definition, result, log tail
+  deferred-run [--json] log NAME [--lines N]     the job's log tail
+  deferred-run [--json] cancel NAME              cancel a pending job
+  deferred-run [--json] run NAME                 run a pending job NOW (ignores the gate)
+  deferred-run [--json] check                    the idle gate right now (exit 0 idle, 1 busy)
+  deferred-run poll                              run the ready jobs (the timer's entry point)
+  deferred-run daemon                            poll every --interval seconds (no systemd/cron)
+  deferred-run version
+
+Spec (stdin JSON): {name, argv, gate?, not_before?, expires?, timeout?, cwd?, user?,
+quiet?, quiet_attached?, live_window?, ends_session?, replace?}
+
+Settings: /etc/deferred-run.conf (JOBS_DIR, LOCK, GATE, GATE_DB, GATE_PORTS, GATE_QUIET,
+GATE_QUIET_ATTACHED, GATE_LIVE_WINDOW, DEFAULT_TIMEOUT, DEFAULT_EXPIRES), overridable with
+DEFERRED_RUN_CONFIG pointing at another file.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+VERSION = "0.1.0"
+NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+DURATION_RE = re.compile(r"^\s*(?:(\d+(?:\.\d+)?)\s*([smhd]))+\s*$")
+DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([smhd])")
+UNIT_SECONDS = {"s": 1.0, "m": 60.0, "h": 3600.0, "d": 86400.0}
+
+DEFAULTS = {
+    "JOBS_DIR": "/var/lib/deferred-run/jobs",
+    "LOCK": "/run/lock/deferred-run.lock",
+    "GATE": "",
+    "GATE_DB": "",
+    "GATE_PORTS": "4096,4097",
+    "GATE_QUIET": "120",
+    "GATE_QUIET_ATTACHED": "1800",
+    "GATE_LIVE_WINDOW": "600",
+    "DEFAULT_TIMEOUT": "600",
+    "DEFAULT_EXPIRES": "86400",
+}
+CONFIG_PATH = os.environ.get("DEFERRED_RUN_CONFIG", "/etc/deferred-run.conf")
+
+SPEC_KEYS = {
+    "name",
+    "argv",
+    "gate",
+    "not_before",
+    "expires",
+    "timeout",
+    "cwd",
+    "user",
+    "quiet",
+    "quiet_attached",
+    "live_window",
+    "ends_session",
+    "replace",
+}
+
+
+class DeferredError(Exception):
+    """A stated reason the command cannot proceed (printed as {"error": ...} under --json)."""
+
+
+# --- settings ---------------------------------------------------------------------------------
+
+
+def load_config(path: str = CONFIG_PATH) -> dict[str, str]:
+    values = dict(DEFAULTS)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                values[key.strip()] = value.strip().strip('"')
+    except OSError:
+        pass
+    return values
+
+
+def jobs_dir(cfg: dict[str, str]) -> Path:
+    return Path(cfg["JOBS_DIR"])
+
+
+def lock_path(cfg: dict[str, str]) -> Path:
+    configured = Path(cfg["LOCK"])
+    try:
+        configured.parent.mkdir(parents=True, exist_ok=True)
+        probe = configured.parent / f".deferred-run-probe-{os.getpid()}"
+        probe.write_text("")
+        probe.unlink()
+        return configured
+    except OSError:
+        return Path(tempfile.gettempdir()) / "deferred-run.lock"
+
+
+def gate_program(cfg: dict[str, str]) -> str:
+    """GATE from the config, else opencode-gate next to this script, else on PATH."""
+    if cfg.get("GATE"):
+        return cfg["GATE"]
+    sibling = Path(__file__).resolve().with_name("opencode-gate")
+    if sibling.is_file():
+        return str(sibling)
+    found = shutil.which("opencode-gate")
+    if found:
+        return found
+    return "/usr/local/sbin/opencode-gate"
+
+
+def gate_args(cfg: dict[str, str], quiet: float | None, quiet_attached: float | None,
+              live_window: float | None) -> list[str]:
+    args = [
+        "--ports", cfg["GATE_PORTS"],
+        "--quiet", str(quiet if quiet is not None else cfg["GATE_QUIET"]),
+        "--quiet-attached", str(quiet_attached if quiet_attached is not None else cfg["GATE_QUIET_ATTACHED"]),
+        "--live-window", str(live_window if live_window is not None else cfg["GATE_LIVE_WINDOW"]),
+    ]
+    if cfg.get("GATE_DB"):
+        args = ["--db", cfg["GATE_DB"], *args]
+    return args
+
+
+# --- small parsers ----------------------------------------------------------------------------
+
+
+def parse_duration(value: object, field: str, *, allow_zero: bool = False) -> float:
+    """Seconds from a number or a duration string like "30m", "2h", "1d", "1h30m"."""
+    if isinstance(value, bool):
+        raise DeferredError(f"{field} must be a duration, got {value!r}")
+    if isinstance(value, (int, float)):
+        seconds = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            raise DeferredError(f"{field} is empty")
+        if DURATION_RE.match(text):
+            seconds = 0.0
+            for amount, unit in DURATION_PART_RE.findall(text):
+                seconds += float(amount) * UNIT_SECONDS[unit]
+        else:
+            try:
+                seconds = float(text)
+            except ValueError:
+                raise DeferredError(
+                    f"{field} must be a duration (e.g. '30m', '2h', '1d', or seconds), got {value!r}"
+                ) from None
+    else:
+        raise DeferredError(f"{field} must be a duration, got {value!r}")
+    if seconds < 0 or (seconds == 0 and not allow_zero):
+        raise DeferredError(f"{field} must be positive (got {value!r})")
+    return seconds
+
+
+def parse_not_before(value: object, now: float) -> float | None:
+    """Epoch seconds for not_before: epoch number, 'HH:MM' (next UTC occurrence), ISO 8601, or a duration."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise DeferredError("not_before must be a time, got a boolean")
+    if isinstance(value, (int, float)):
+        return float(value)
+    if not isinstance(value, str):
+        raise DeferredError(f"not_before must be a time, got {value!r}")
+    text = value.strip()
+    if not text:
+        return None
+    if DURATION_RE.match(text) or re.match(r"^\d+(?:\.\d+)?$", text):
+        return now + parse_duration(text, "not_before", allow_zero=True)
+    clock = re.match(r"^([01]?\d|2[0-3]):([0-5]\d)$", text)
+    if clock:
+        moment = dt.datetime.now(dt.timezone.utc).replace(
+            hour=int(clock.group(1)), minute=int(clock.group(2)), second=0, microsecond=0
+        )
+        if moment.timestamp() <= now:
+            moment += dt.timedelta(days=1)
+        return moment.timestamp()
+    try:
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        raise DeferredError(
+            f"not_before must be a duration, 'HH:MM' (UTC), or ISO 8601 (got {value!r})"
+        ) from None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.timestamp()
+
+
+def iso(epoch: float | None) -> str | None:
+    if epoch is None:
+        return None
+    return dt.datetime.fromtimestamp(epoch, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- job storage ------------------------------------------------------------------------------
+
+
+def job_path(cfg: dict[str, str], name: str) -> Path:
+    return jobs_dir(cfg) / f"{name}.json"
+
+
+def log_path(cfg: dict[str, str], name: str) -> Path:
+    return jobs_dir(cfg) / f"{name}.log"
+
+
+def ensure_jobs_dir(cfg: dict[str, str]) -> Path:
+    directory = jobs_dir(cfg)
+    directory.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        directory.chmod(0o700)
+    return directory
+
+
+def atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def save_job(cfg: dict[str, str], job: dict[str, object]) -> None:
+    atomic_write(job_path(cfg, str(job["name"])), json.dumps(job, indent=2, sort_keys=True) + "\n")
+
+
+def load_job(cfg: dict[str, str], name: str) -> dict[str, object]:
+    path = job_path(cfg, name)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise DeferredError(f"no job named {name!r} (see: deferred-run list)") from None
+    except (OSError, json.JSONDecodeError) as exc:
+        raise DeferredError(f"job file {path} is unreadable: {exc}") from None
+    if not isinstance(data, dict):
+        raise DeferredError(f"job file {path} is not a JSON object")
+    return data
+
+
+def load_jobs(cfg: dict[str, str]) -> list[dict[str, object]]:
+    directory = jobs_dir(cfg)
+    if not directory.is_dir():
+        return []
+    jobs: list[dict[str, object]] = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(data, dict) and "name" in data:
+            jobs.append(data)
+    return jobs
+
+
+def check_name(name: object) -> str:
+    if not isinstance(name, str) or not NAME_RE.match(name):
+        raise DeferredError(
+            f"name must match {NAME_RE.pattern} (lowercase letters, digits, dashes; max 40), got {name!r}"
+        )
+    return name
+
+
+# --- the gate ---------------------------------------------------------------------------------
+
+
+def run_gate(cfg: dict[str, str], quiet: float | None = None, quiet_attached: float | None = None,
+             live_window: float | None = None) -> dict[str, object]:
+    """Call opencode-gate; always returns a dict (state 'unknown' on failure)."""
+    program = gate_program(cfg)
+    try:
+        completed = subprocess.run(
+            [program, "--json", *gate_args(cfg, quiet, quiet_attached, live_window)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"state": "unknown", "error": f"gate {program} failed: {exc}"}
+    try:
+        verdict = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return {
+            "state": "unknown",
+            "error": f"gate {program} printed no JSON (exit {completed.returncode}): "
+                     f"{(completed.stderr or completed.stdout).strip()[:200]}",
+        }
+    if not isinstance(verdict, dict):
+        return {"state": "unknown", "error": f"gate {program} did not print a JSON object"}
+    return verdict
+
+
+# --- running a job ----------------------------------------------------------------------------
+
+
+def process_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def run_job(cfg: dict[str, str], job: dict[str, object], *, forced: bool = False) -> dict[str, object]:
+    """Run the job now (the caller checked the gate); records result and log, returns the job."""
+    name = str(job["name"])
+    log_file = log_path(cfg, name)
+    job["state"] = "running"
+    job["pid"] = None
+    job["started"] = time.time()
+    save_job(cfg, job)
+    started = job["started"]
+    stamp = iso(started)
+    try:
+        with open(log_file, "ab") as log:
+            header = f"--- {stamp} run (forced={str(forced).lower()}) {json.dumps(job['argv'])}\n"
+            log.write(header.encode())
+            log.flush()
+            try:
+                proc = subprocess.Popen(
+                    list(job["argv"]),  # type: ignore[arg-type]
+                    cwd=str(job["cwd"]) if job.get("cwd") else None,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                    close_fds=True,
+                    user=str(job["user"]) if job.get("user") else None,
+                )
+            except (OSError, ValueError) as exc:
+                log.write(f"cannot start: {exc}\n".encode())
+                job["state"] = "failed"
+                job["pid"] = None
+                job["result"] = {
+                    "exit_code": None,
+                    "error": str(exc),
+                    "started": started,
+                    "finished": time.time(),
+                    "forced": forced,
+                    "timed_out": False,
+                }
+                save_job(cfg, job)
+                return job
+            job["pid"] = proc.pid
+            save_job(cfg, job)
+            timed_out = False
+            try:
+                code = proc.wait(timeout=float(job["timeout"]))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                try:
+                    code = proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:  # pragma: no cover - SIGKILL was sent
+                    code = -9
+            if timed_out:
+                log.write(f"--- timed out after {job['timeout']}s, killed\n".encode())
+    except OSError as exc:
+        job["state"] = "failed"
+        job["pid"] = None
+        job["result"] = {
+            "exit_code": None,
+            "error": f"log file {log_file}: {exc}",
+            "started": started,
+            "finished": time.time(),
+            "forced": forced,
+            "timed_out": False,
+        }
+        save_job(cfg, job)
+        return job
+    finished = time.time()
+    job["pid"] = None
+    job["state"] = "done" if (code == 0 and not timed_out) else "failed"
+    job["result"] = {
+        "exit_code": code,
+        "started": started,
+        "finished": finished,
+        "duration_s": round(finished - started, 2),
+        "forced": forced,
+        "timed_out": timed_out,
+    }
+    save_job(cfg, job)
+    return job
+
+
+def poll_once(cfg: dict[str, str]) -> list[dict[str, object]]:
+    """One pass: expire, settle stale runners, run every ready job whose gate is open."""
+    ensure_jobs_dir(cfg)
+    lock = lock_path(cfg)
+    with open(lock, "w") as lock_handle:
+        try:
+            fcntl.flock(lock_handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        acted: list[dict[str, object]] = []
+        now = time.time()
+        pending: list[dict[str, object]] = []
+        for job in load_jobs(cfg):
+            if job.get("state") == "running":
+                pid = job.get("pid")
+                if isinstance(pid, int) and not process_alive(pid):
+                    job["state"] = "failed"
+                    job["pid"] = None
+                    job["result"] = {
+                        "exit_code": None,
+                        "error": "the runner died before the job finished",
+                        "started": job.get("started"),
+                        "finished": now,
+                        "forced": bool(job.get("forced")),
+                        "timed_out": False,
+                    }
+                    save_job(cfg, job)
+                    acted.append(job)
+                continue
+            if job.get("state") != "pending":
+                continue
+            if job.get("expires") is not None and now > float(job["expires"]):  # type: ignore[arg-type]
+                job["state"] = "expired"
+                save_job(cfg, job)
+                acted.append(job)
+                continue
+            pending.append(job)
+        pending.sort(key=lambda item: (float(item.get("created") or 0), str(item.get("name"))))
+        for job in pending:
+            now = time.time()
+            if job.get("not_before") is not None and now < float(job["not_before"]):  # type: ignore[arg-type]
+                continue
+            if job.get("gate", "idle") == "idle":
+                verdict = run_gate(
+                    cfg,
+                    quiet=job.get("quiet"),  # type: ignore[arg-type]
+                    quiet_attached=job.get("quiet_attached"),  # type: ignore[arg-type]
+                    live_window=job.get("live_window"),  # type: ignore[arg-type]
+                )
+                job["last_gate"] = verdict
+                job["last_gate_at"] = now
+                if verdict.get("state") != "idle":
+                    save_job(cfg, job)
+                    acted.append({"name": job["name"], "state": job["state"], "gate": verdict})
+                    continue
+            job = run_job(cfg, job)
+            acted.append(job)
+        return acted
+
+
+# --- output helpers ---------------------------------------------------------------------------
+
+
+class Reporter:
+    def __init__(self, as_json: bool) -> None:
+        self.as_json = as_json
+
+    def emit(self, payload: object) -> None:
+        if self.as_json:
+            print(json.dumps(payload, sort_keys=True))
+        else:
+            print(payload if isinstance(payload, str) else json.dumps(payload, indent=2, sort_keys=True))
+
+
+def fail(message: str, as_json: bool) -> int:
+    if as_json:
+        print(json.dumps({"error": message}))
+    else:
+        print(f"deferred-run: {message}", file=sys.stderr)
+    return 1
+
+
+def job_summary(job: dict[str, object]) -> dict[str, object]:
+    return {
+        "name": job.get("name"),
+        "state": job.get("state"),
+        "gate": job.get("gate"),
+        "not_before": iso(job.get("not_before")),  # type: ignore[arg-type]
+        "expires": iso(job.get("expires")),  # type: ignore[arg-type]
+        "created": iso(job.get("created")),  # type: ignore[arg-type]
+        "ends_session": bool(job.get("ends_session")),
+        "argv": job.get("argv"),
+        "user": job.get("user"),
+        "cwd": job.get("cwd"),
+        "last_gate": job.get("last_gate"),
+        "last_gate_at": iso(job.get("last_gate_at")),  # type: ignore[arg-type]
+        "result": job.get("result"),
+    }
+
+
+def tail(path: Path, lines: int) -> str:
+    try:
+        data = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(data[-lines:]) if lines > 0 else ""
+
+
+# --- commands ---------------------------------------------------------------------------------
+
+
+def cmd_add(cfg: dict[str, str], reporter: Reporter, source: str) -> int:
+    try:
+        raw = sys.stdin.read()
+    except OSError as exc:
+        return fail(f"cannot read the spec from stdin: {exc}", reporter.as_json)
+    if source:
+        raw = source
+    try:
+        spec = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        return fail(f"spec is not valid JSON: {exc}", reporter.as_json)
+    if not isinstance(spec, dict):
+        return fail("spec must be a JSON object", reporter.as_json)
+    unknown = sorted(set(spec) - SPEC_KEYS)
+    if unknown:
+        return fail(f"unknown spec field(s): {', '.join(unknown)}", reporter.as_json)
+
+    now = time.time()
+    try:
+        name = check_name(spec.get("name"))
+        argv = spec.get("argv")
+        if (
+            not isinstance(argv, list)
+            or not argv
+            or not all(isinstance(part, str) and part and "\0" not in part for part in argv)
+        ):
+            raise DeferredError("argv must be a non-empty array of non-empty strings")
+        gate = spec.get("gate", "idle")
+        if gate not in ("idle", "none"):
+            raise DeferredError(f"gate must be 'idle' or 'none' (got {gate!r})")
+        timeout = parse_duration(spec.get("timeout", cfg["DEFAULT_TIMEOUT"]), "timeout")
+        expires_in = parse_duration(spec.get("expires", cfg["DEFAULT_EXPIRES"]), "expires")
+        not_before = parse_not_before(spec.get("not_before"), now)
+        ends_session = spec.get("ends_session", False)
+        replace = spec.get("replace", False)
+        if not isinstance(ends_session, bool) or not isinstance(replace, bool):
+            raise DeferredError("ends_session and replace must be booleans")
+        cwd = spec.get("cwd")
+        if cwd is not None and (not isinstance(cwd, str) or not cwd.startswith("/")):
+            raise DeferredError("cwd must be an absolute path")
+        user = spec.get("user")
+        if user is not None and (not isinstance(user, str) or not re.match(r"^[a-z_][a-z0-9_-]*$", user)):
+            raise DeferredError(f"user must be a POSIX user name (got {user!r})")
+        thresholds: dict[str, int | None] = {}
+        for field in ("quiet", "quiet_attached", "live_window"):
+            value = spec.get(field)
+            if value is None:
+                thresholds[field] = None
+            elif isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0:
+                thresholds[field] = int(value)
+            else:
+                raise DeferredError(f"{field} must be a positive number of seconds")
+    except DeferredError as exc:
+        return fail(str(exc), reporter.as_json)
+
+    ensure_jobs_dir(cfg)
+    path = job_path(cfg, name)
+    if path.exists():
+        try:
+            existing = load_job(cfg, name)
+        except DeferredError:
+            existing = None
+        if not replace:
+            state = existing.get("state") if existing else "unreadable"
+            return fail(
+                f"job {name!r} already exists ({state}); pass replace=true to replace it",
+                reporter.as_json,
+            )
+        if existing and existing.get("state") == "running":
+            return fail(f"job {name!r} is running; it cannot be replaced", reporter.as_json)
+        with contextlib.suppress(OSError):
+            log_path(cfg, name).unlink()
+
+    job: dict[str, object] = {
+        "name": name,
+        "argv": argv,
+        "gate": gate,
+        "not_before": not_before,
+        "expires": now + expires_in,
+        "timeout": timeout,
+        "cwd": cwd,
+        "user": user,
+        "quiet": thresholds["quiet"],
+        "quiet_attached": thresholds["quiet_attached"],
+        "live_window": thresholds["live_window"],
+        "ends_session": ends_session,
+        "created": now,
+        "state": "pending",
+        "pid": None,
+        "last_gate": None,
+        "last_gate_at": None,
+        "result": None,
+    }
+    save_job(cfg, job)
+    reporter.emit(job_summary(job))
+    return 0
+
+
+def cmd_list(cfg: dict[str, str], reporter: Reporter) -> int:
+    jobs = [job_summary(job) for job in load_jobs(cfg)]
+    jobs.sort(key=lambda item: (str(item.get("state")), str(item.get("name"))))
+    if reporter.as_json:
+        reporter.emit({"jobs": jobs})
+    else:
+        if not jobs:
+            print("no jobs")
+        for item in jobs:
+            when = item.get("not_before") or "now"
+            print(f"{item['name']:<28} {item['state']:<10} gate={item['gate']:<4} not_before={when}")
+    return 0
+
+
+def cmd_show(cfg: dict[str, str], reporter: Reporter, name: str, lines: int) -> int:
+    try:
+        job = load_job(cfg, name)
+    except DeferredError as exc:
+        return fail(str(exc), reporter.as_json)
+    log_tail = tail(log_path(cfg, name), lines)
+    payload = {"job": job_summary(job), "log": log_tail}
+    if reporter.as_json:
+        reporter.emit(payload)
+    else:
+        reporter.emit({"job": payload["job"], "log_tail": log_tail})
+    return 0
+
+
+def cmd_log(cfg: dict[str, str], reporter: Reporter, name: str, lines: int) -> int:
+    try:
+        load_job(cfg, name)
+    except DeferredError as exc:
+        return fail(str(exc), reporter.as_json)
+    log_tail = tail(log_path(cfg, name), lines)
+    reporter.emit({"name": name, "log": log_tail} if reporter.as_json else log_tail or "(empty log)")
+    return 0
+
+
+def cmd_cancel(cfg: dict[str, str], reporter: Reporter, name: str) -> int:
+    try:
+        job = load_job(cfg, name)
+    except DeferredError as exc:
+        return fail(str(exc), reporter.as_json)
+    if job.get("state") != "pending":
+        return fail(f"job {name!r} is {job.get('state')}; only a pending job can be cancelled",
+                    reporter.as_json)
+    job["state"] = "cancelled"
+    save_job(cfg, job)
+    reporter.emit(job_summary(job))
+    return 0
+
+
+def cmd_run(cfg: dict[str, str], reporter: Reporter, name: str) -> int:
+    try:
+        job = load_job(cfg, name)
+    except DeferredError as exc:
+        return fail(str(exc), reporter.as_json)
+    if job.get("state") not in ("pending",):
+        return fail(f"job {name!r} is {job.get('state')}; only a pending job can be run",
+                    reporter.as_json)
+    ensure_jobs_dir(cfg)
+    job = run_job(cfg, job, forced=True)
+    reporter.emit(job_summary(job))
+    return 0 if job.get("state") == "done" else 1
+
+
+def cmd_check(cfg: dict[str, str], reporter: Reporter) -> int:
+    verdict = run_gate(cfg)
+    reporter.emit(verdict)
+    return 0 if verdict.get("state") == "idle" else 1
+
+
+def cmd_poll(cfg: dict[str, str], reporter: Reporter) -> int:
+    acted = poll_once(cfg)
+    if reporter.as_json:
+        reporter.emit({"acted": [job_summary(job) if "argv" in job else job for job in acted]})
+    else:
+        for entry in acted:
+            if "argv" in entry:
+                print(f"{entry.get('name')}: {entry.get('state')}")
+            else:
+                print(f"{entry.get('name')}: deferred ({entry.get('state')})")
+    return 0
+
+
+def cmd_daemon(cfg: dict[str, str], reporter: Reporter, interval: float) -> int:
+    while True:
+        acted = poll_once(cfg)
+        if reporter.as_json:
+            reporter.emit({"acted": [job_summary(job) if "argv" in job else job for job in acted]})
+        time.sleep(interval)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="deferred-run", description=__doc__.splitlines()[0])
+    parser.add_argument("--json", action="store_true", help="print one JSON object per call")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    add = sub.add_parser("add", help="add a job from a JSON spec on stdin")
+    add.add_argument("--spec-stdin", action="store_true", help="read the spec from stdin (default)")
+    add.add_argument("--spec", default="", help="the JSON spec as an argument (instead of stdin)")
+
+    sub.add_parser("list", help="list jobs")
+
+    show = sub.add_parser("show", help="a job: definition, result, log tail")
+    show.add_argument("name")
+    show.add_argument("--lines", type=int, default=40)
+
+    log = sub.add_parser("log", help="the job's log tail")
+    log.add_argument("name")
+    log.add_argument("--lines", type=int, default=40)
+
+    cancel = sub.add_parser("cancel", help="cancel a pending job")
+    cancel.add_argument("name")
+
+    run = sub.add_parser("run", help="run a pending job now (ignores the gate)")
+    run.add_argument("name")
+
+    sub.add_parser("check", help="the idle gate right now")
+    sub.add_parser("poll", help="run the ready jobs (the timer's entry point)")
+
+    daemon = sub.add_parser("daemon", help="poll every --interval seconds")
+    daemon.add_argument("--interval", type=float, default=120.0)
+
+    sub.add_parser("version", help="print the version")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = load_config()
+    reporter = Reporter(bool(args.json))
+    try:
+        if args.command == "add":
+            return cmd_add(cfg, reporter, args.spec)
+        if args.command == "list":
+            return cmd_list(cfg, reporter)
+        if args.command == "show":
+            return cmd_show(cfg, reporter, args.name, args.lines)
+        if args.command == "log":
+            return cmd_log(cfg, reporter, args.name, args.lines)
+        if args.command == "cancel":
+            return cmd_cancel(cfg, reporter, args.name)
+        if args.command == "run":
+            return cmd_run(cfg, reporter, args.name)
+        if args.command == "check":
+            return cmd_check(cfg, reporter)
+        if args.command == "poll":
+            return cmd_poll(cfg, reporter)
+        if args.command == "daemon":
+            return cmd_daemon(cfg, reporter, args.interval)
+        if args.command == "version":
+            reporter.emit({"name": "deferred-run", "version": VERSION})
+            return 0
+    except DeferredError as exc:
+        return fail(str(exc), reporter.as_json)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
