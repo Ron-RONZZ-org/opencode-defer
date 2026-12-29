@@ -15,6 +15,6 @@ jobs:
         with:
           node-version: "22"
       - name: Plugin tests (spec + broker transport)
-        run: node --test test/
+        run: node --test test/*.test.js
       - name: Host tests (broker + idle gate)
         run: python3 -m unittest discover -s test/host -p 'test_*.py' -v

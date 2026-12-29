@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: "22"
-      - run: node --test test/
+      - run: node --test test/*.test.js
       - run: python3 -m unittest discover -s test/host -p 'test_*.py'
 
   publish:
