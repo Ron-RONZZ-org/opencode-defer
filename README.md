@@ -103,7 +103,26 @@ saves. A site can `deny` `defer.run` outright.
 
 ## How the gate decides
 
-`opencode-gate` reads the opencode SQLite database **read-only** (no token, no API):
+**API mode** (`GATE_API_URL` set, e.g. `http://127.0.0.1:4096`) asks the running opencode
+server over HTTP with Basic auth (`opencode:<password>`; from `GATE_API_PASSWORD_FILE`, or
+`GATE_API_PASSWORD_KEY` in `GATE_API_PASSWORD_ENV_FILE`, or `OPENCODE_PASSWORD` — never logged):
+
+* `GET /api/session/active` lists the sessions whose agent is running right now in the server
+  process — authoritative, independent of attached clients or message cadence;
+* `GET /api/experimental/job?status=running` lists running background jobs (held while
+  `GATE_API_HOLD_JOBS` is enabled, default `1`);
+* any active session or running job holds the gate **busy**; otherwise it opens after
+  `--quiet` seconds (120) of no writes to the database;
+* **any API failure** (connection refused, timeout, 401/403, 5xx, malformed JSON, missing
+  password) reports `state: "unknown"` (exit 2), so jobs are held and never opened on an
+  unverified state. `clients` and `quiet_attached` apply to legacy DB-only mode only.
+
+Deferred jobs with `gate: "idle"` need **two consecutive idle polls**
+(`GATE_IDLE_CONFIRMATIONS`, default `2`; the poller runs every 2 minutes) before they run; a
+busy/unknown poll resets the count.
+
+**Legacy DB-only mode** (`GATE_API_URL` empty) reads the opencode SQLite database
+**read-only**:
 
 * a session is **busy** while `time_busy > time_idle`;
 * a busy session that wrote a message within `--live-window` seconds (600) is a **live turn**;
@@ -112,7 +131,7 @@ saves. A site can `deny` `defer.run` outright.
   — or `--quiet-attached` (1800) while a client still holds one of the opencode ports
   (`--ports`, default `4096,4097`), so an idle attached client cannot hold it shut for ever.
 
-Exit status: `0` idle, `1` busy, `2` error. The database defaults to
+Exit status: `0` idle, `1` busy, `2` error/unknown. The database defaults to
 `$XDG_DATA_HOME/opencode/opencode.db` or `~/.local/share/opencode/opencode.db`; set `GATE_DB`
 in `/etc/deferred-run.conf` if opencode's data directory is elsewhere (e.g. a container
 bind-mount).

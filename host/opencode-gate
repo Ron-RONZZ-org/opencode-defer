@@ -1,7 +1,22 @@
 #!/usr/bin/env python3
 """opencode-gate — is the opencode agent idle? (the gate deferred-run jobs wait for)
 
-Reads the opencode SQLite database read-only (no API token, no opencode process is asked) plus
+Two modes:
+
+API mode (GATE_API_URL set): asks the running opencode server over HTTP (Basic auth
+``opencode:<password>``, never logged):
+
+  * ``GET /api/session/active`` lists the sessions whose agent is running right now in this
+    server process — authoritative, independent of attached clients or message cadence;
+  * ``GET /api/experimental/job?status=running`` lists running background jobs (held when
+    GATE_API_HOLD_JOBS is enabled);
+  * the gate is BUSY while any session is active or any background job is running, or until
+    nothing was written for ``--quiet`` seconds (a settle window);
+  * ANY API failure (connection refused, timeout, 401/403, 5xx, malformed JSON, missing
+    password) returns ``state: "unknown"`` and exit 2, so jobs are held, never opened on an
+    unverified state.
+
+Legacy DB-only mode (GATE_API_URL empty): reads the opencode SQLite database read-only plus
 the kernel TCP table:
 
   * a session is BUSY while ``time_busy > time_idle``;
@@ -11,31 +26,43 @@ the kernel TCP table:
     ``--quiet`` seconds (``--quiet-attached`` while a client still holds one of the opencode
     ports, so an idle attached client cannot hold the gate shut for ever).
 
-Exit status: 0 idle (go), 1 busy (wait), 2 error (unreadable database, bad usage).
-The output is one JSON object, on stdout, in every case.
+Exit status: 0 idle (go), 1 busy (wait), 2 error/unknown (read-only database failure, API
+failure, bad usage). The output is one JSON object, on stdout, in every case.
 
 Settings come from flags, then the environment (OPENCODE_GATE_DB, OPENCODE_GATE_PORTS,
-OPENCODE_GATE_QUIET, OPENCODE_GATE_QUIET_ATTACHED, OPENCODE_GATE_LIVE_WINDOW), then
-/etc/deferred-run.conf (GATE_DB, GATE_PORTS, GATE_QUIET, GATE_QUIET_ATTACHED,
-GATE_LIVE_WINDOW), then the defaults below. The database defaults to
-``$XDG_DATA_HOME/opencode/opencode.db`` or ``~/.local/share/opencode/opencode.db``.
+OPENCODE_GATE_QUIET, OPENCODE_GATE_QUIET_ATTACHED, OPENCODE_GATE_LIVE_WINDOW,
+OPENCODE_GATE_API_URL, OPENCODE_GATE_API_PASSWORD_FILE, OPENCODE_GATE_API_PASSWORD_ENV_FILE,
+OPENCODE_GATE_API_PASSWORD_KEY, OPENCODE_GATE_API_TIMEOUT, OPENCODE_GATE_API_HOLD_JOBS),
+then /etc/deferred-run.conf (GATE_DB, GATE_PORTS, GATE_QUIET, GATE_QUIET_ATTACHED,
+GATE_LIVE_WINDOW, GATE_API_URL, GATE_API_PASSWORD_FILE, GATE_API_PASSWORD_ENV_FILE,
+GATE_API_PASSWORD_KEY, GATE_API_TIMEOUT, GATE_API_HOLD_JOBS), then the defaults below.
+The database defaults to ``$XDG_DATA_HOME/opencode/opencode.db`` or
+``~/.local/share/opencode/opencode.db``.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import sqlite3
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 DEFAULT_PORTS = "4096,4097"
 DEFAULT_QUIET = 120.0
 DEFAULT_QUIET_ATTACHED = 1800.0
 DEFAULT_LIVE_WINDOW = 600.0
+DEFAULT_API_TIMEOUT = 3.0
 CONFIG_PATH = os.environ.get("DEFERRED_RUN_CONFIG", "/etc/deferred-run.conf")
+
+
+class GateConfigError(Exception):
+    """A stated reason the gate cannot query the API (reported as state unknown)."""
 
 
 def load_config(path: str = CONFIG_PATH) -> dict[str, str]:
@@ -58,6 +85,87 @@ def _setting(cfg: dict[str, str], config_key: str, env_key: str, default: str) -
     if env_key in os.environ:
         return os.environ[env_key]
     return cfg.get(config_key, default)
+
+
+def read_env_file_value(path: str, key: str) -> str:
+    """Value of KEY=value in a compose env file (quotes and a leading export are stripped)."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                if line.startswith("export "):
+                    line = line[len("export "):].lstrip()
+                name, _, value = line.partition("=")
+                if name.strip() != key:
+                    continue
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                if not value:
+                    raise GateConfigError(f"{key} is empty in {path}")
+                return value
+    except OSError as exc:
+        raise GateConfigError(f"cannot read {path}: {exc}") from None
+    raise GateConfigError(f"{key} not found in {path}")
+
+
+def api_password(flag_value: str, env_file: str, env_key: str) -> str:
+    """Password from a single-secret file, an env file key, or OPENCODE_PASSWORD."""
+    if flag_value:
+        try:
+            with open(flag_value, encoding="utf-8") as handle:
+                value = handle.read().strip()
+        except OSError as exc:
+            raise GateConfigError(f"cannot read password file {flag_value}: {exc}") from None
+        if not value:
+            raise GateConfigError(f"password file {flag_value} is empty")
+        return value.splitlines()[0].strip()
+    if env_file:
+        return read_env_file_value(env_file, env_key)
+    value = os.environ.get("OPENCODE_PASSWORD", "").strip()
+    if value:
+        return value
+    raise GateConfigError("no API password configured (password file, env file, or OPENCODE_PASSWORD)")
+
+
+def api_get_json(url: str, password: str, timeout: float) -> object:
+    """GET a JSON value from the opencode API; any failure raises GateConfigError."""
+    token = base64.b64encode(f"opencode:{password}".encode()).decode("ascii")
+    request = urllib.request.Request(url, headers={"Authorization": f"Basic {token}", "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            raw = response.read()
+    except urllib.error.HTTPError as exc:
+        raise GateConfigError(f"GET {url} returned HTTP {exc.code}") from None
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise GateConfigError(f"GET {url} failed: {getattr(exc, 'reason', exc)}") from None
+    if status != 200:
+        raise GateConfigError(f"GET {url} returned HTTP {status}")
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise GateConfigError(f"GET {url} returned invalid JSON: {exc}") from None
+
+
+def api_active_sessions(base_url: str, password: str, timeout: float) -> int:
+    payload = api_get_json(f"{base_url.rstrip('/')}/api/session/active", password, timeout)
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, dict):
+        raise GateConfigError("GET /api/session/active returned no data object")
+    return len(data)
+
+
+def api_running_jobs(base_url: str, password: str, timeout: float) -> int:
+    payload = api_get_json(
+        f"{base_url.rstrip('/')}/api/experimental/job?status=running", password, timeout
+    )
+    data = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(data, list):
+        raise GateConfigError("GET /api/experimental/job returned no data list")
+    return len(data)
 
 
 def default_db() -> str:
@@ -95,8 +203,13 @@ def evaluate(
     quiet_attached: float,
     live_window: float,
     now: float | None = None,
+    api: dict[str, object] | None = None,
 ) -> tuple[dict[str, object], int]:
-    """Return (verdict, exit code) for the opencode database at ``db_path``."""
+    """Return (verdict, exit code) for the opencode database at ``db_path``.
+
+    ``api`` selects API mode (url, password_file, password_env_file, password_key, timeout,
+    hold_jobs); None or an empty url keeps the legacy DB-only gate.
+    """
     now = time.time() if now is None else now
     now_ms = int(now * 1000)
     if not os.path.isfile(db_path):
@@ -139,10 +252,55 @@ def evaluate(
     quiet_s = 10**9 if last_activity == 0 else max(0, (now_ms - last_activity) // 1000)
 
     clients = established_clients(ports)
+    api_url = str(api.get("url") or "") if api else ""
+    if api_url:
+        hold_jobs = bool(api.get("hold_jobs", True))
+        try:
+            password = api_password(
+                str(api.get("password_file") or ""),
+                str(api.get("password_env_file") or ""),
+                str(api.get("password_key") or "OPENCODE_PASSWORD"),
+            )
+            timeout = float(api.get("timeout") or DEFAULT_API_TIMEOUT)
+            active_sessions = api_active_sessions(api_url, password, timeout)
+            active_jobs = api_running_jobs(api_url, password, timeout) if hold_jobs else None
+        except GateConfigError as exc:
+            return (
+                {
+                    "state": "unknown",
+                    "mode": "api",
+                    "error": str(exc),
+                    "api_url": api_url,
+                    "db": db_path,
+                    "clients": clients,
+                },
+                2,
+            )
+        state = (
+            "busy"
+            if (active_sessions > 0 or (active_jobs or 0) > 0 or quiet_s < quiet)
+            else "idle"
+        )
+        verdict: dict[str, object] = {
+            "state": state,
+            "mode": "api",
+            "active_sessions": active_sessions,
+            "active_jobs": active_jobs,
+            "active_source": "api",
+            "jobs_source": "api" if hold_jobs else "disabled",
+            "quiet_s": int(quiet_s),
+            "quiet_needed_s": int(quiet),
+            "clients": clients,
+            "db": db_path,
+            "api_url": api_url,
+        }
+        return verdict, (0 if state == "idle" else 1)
+
     quiet_needed = quiet_attached if clients > 0 else quiet
     state = "idle" if (live_turns == 0 and quiet_s >= quiet_needed) else "busy"
-    verdict: dict[str, object] = {
+    verdict = {
         "state": state,
+        "mode": "db",
         "live_turns": live_turns,
         "stalled": stalled,
         "quiet_s": int(quiet_s),
@@ -177,6 +335,15 @@ def _number(text: str, name: str) -> float:
     return value
 
 
+def _bool(text: str, name: str) -> bool:
+    value = str(text).strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value in ("0", "false", "no", "off"):
+        return False
+    raise SystemExit(f"opencode-gate: {name} must be 0/1 or true/false (got {text!r})")
+
+
 def main(argv: list[str] | None = None) -> int:
     cfg = load_config()
     parser = argparse.ArgumentParser(
@@ -202,6 +369,35 @@ def main(argv: list[str] | None = None) -> int:
             cfg, "GATE_LIVE_WINDOW", "OPENCODE_GATE_LIVE_WINDOW", str(DEFAULT_LIVE_WINDOW)
         ),
     )
+    parser.add_argument(
+        "--api-url", default=_setting(cfg, "GATE_API_URL", "OPENCODE_GATE_API_URL", "")
+    )
+    parser.add_argument(
+        "--api-password-file",
+        default=_setting(cfg, "GATE_API_PASSWORD_FILE", "OPENCODE_GATE_API_PASSWORD_FILE", ""),
+    )
+    parser.add_argument(
+        "--api-password-env-file",
+        default=_setting(
+            cfg, "GATE_API_PASSWORD_ENV_FILE", "OPENCODE_GATE_API_PASSWORD_ENV_FILE", ""
+        ),
+    )
+    parser.add_argument(
+        "--api-password-key",
+        default=_setting(
+            cfg, "GATE_API_PASSWORD_KEY", "OPENCODE_GATE_API_PASSWORD_KEY", "OPENCODE_PASSWORD"
+        ),
+    )
+    parser.add_argument(
+        "--api-timeout",
+        default=_setting(
+            cfg, "GATE_API_TIMEOUT", "OPENCODE_GATE_API_TIMEOUT", str(DEFAULT_API_TIMEOUT)
+        ),
+    )
+    parser.add_argument(
+        "--api-hold-jobs",
+        default=_setting(cfg, "GATE_API_HOLD_JOBS", "OPENCODE_GATE_API_HOLD_JOBS", "1"),
+    )
     parser.add_argument("--json", action="store_true", help="accepted for symmetry (output is JSON)")
     args = parser.parse_args(argv)
 
@@ -212,6 +408,14 @@ def main(argv: list[str] | None = None) -> int:
         quiet=_number(args.quiet, "--quiet"),
         quiet_attached=_number(args.quiet_attached, "--quiet-attached"),
         live_window=_number(args.live_window, "--live-window"),
+        api={
+            "url": args.api_url,
+            "password_file": args.api_password_file,
+            "password_env_file": args.api_password_env_file,
+            "password_key": args.api_password_key,
+            "timeout": _number(args.api_timeout, "--api-timeout"),
+            "hold_jobs": _bool(args.api_hold_jobs, "--api-hold-jobs"),
+        },
     )
     print(json.dumps(verdict))
     return code
