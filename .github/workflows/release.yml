@@ -5,8 +5,8 @@ name: Release (npm)
 # Settings → Trusted Publisher: repository Ron-RONZZ-org/opencode-defer, workflow
 # release.yml, environment npm.
 #
-# Release: bump package.json's version to X.Y.Z, commit, push the vX.Y.Z tag to Forgejo —
-# the push mirror carries it to GitHub and this workflow publishes.
+# Release: bump package.json's version to X.Y.Z, commit, push the vX.Y.Z tag —
+# this workflow runs the same CI gate, then publishes.
 
 on:
   push:
@@ -18,14 +18,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "22"
-      - run: node --test test/*.test.js
-      - run: python3 -m unittest discover -s test/host -p 'test_*.py'
+    uses: ./.github/workflows/ci.yml
 
   publish:
     needs: test
