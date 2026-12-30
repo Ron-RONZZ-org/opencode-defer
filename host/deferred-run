@@ -30,8 +30,10 @@ Spec (stdin JSON): {name, argv, gate?, not_before?, expires?, timeout?, cwd?, us
 quiet?, quiet_attached?, live_window?, ends_session?, replace?}
 
 Settings: /etc/deferred-run.conf (JOBS_DIR, LOCK, GATE, GATE_DB, GATE_PORTS, GATE_QUIET,
-GATE_QUIET_ATTACHED, GATE_LIVE_WINDOW, DEFAULT_TIMEOUT, DEFAULT_EXPIRES), overridable with
-DEFERRED_RUN_CONFIG pointing at another file.
+GATE_QUIET_ATTACHED, GATE_LIVE_WINDOW, GATE_IDLE_CONFIRMATIONS, GATE_API_URL,
+GATE_API_PASSWORD_FILE, GATE_API_PASSWORD_ENV_FILE, GATE_API_PASSWORD_KEY, GATE_API_TIMEOUT,
+GATE_API_HOLD_JOBS, DEFAULT_TIMEOUT, DEFAULT_EXPIRES), overridable with DEFERRED_RUN_CONFIG
+pointing at another file.
 """
 
 from __future__ import annotations
@@ -66,6 +68,7 @@ DEFAULTS = {
     "GATE_QUIET": "120",
     "GATE_QUIET_ATTACHED": "1800",
     "GATE_LIVE_WINDOW": "600",
+    "GATE_IDLE_CONFIRMATIONS": "2",
     "DEFAULT_TIMEOUT": "600",
     "DEFAULT_EXPIRES": "86400",
 }
@@ -137,6 +140,18 @@ def gate_program(cfg: dict[str, str]) -> str:
     if found:
         return found
     return "/usr/local/sbin/opencode-gate"
+
+
+def idle_confirmations(cfg: dict[str, str]) -> int:
+    """Consecutive idle polls a gated job needs before it runs (at least 1)."""
+    raw = str(cfg.get("GATE_IDLE_CONFIRMATIONS", "2")).strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        raise DeferredError(f"GATE_IDLE_CONFIRMATIONS must be a positive integer (got {raw!r})") from None
+    if value < 1:
+        raise DeferredError(f"GATE_IDLE_CONFIRMATIONS must be at least 1 (got {value})")
+    return value
 
 
 def gate_args(cfg: dict[str, str], quiet: float | None, quiet_attached: float | None,
@@ -470,8 +485,24 @@ def poll_once(cfg: dict[str, str]) -> list[dict[str, object]]:
                 job["last_gate"] = verdict
                 job["last_gate_at"] = now
                 if verdict.get("state") != "idle":
+                    job["idle_checks"] = 0
                     save_job(cfg, job)
                     acted.append({"name": job["name"], "state": job["state"], "gate": verdict})
+                    continue
+                idle_checks = int(job.get("idle_checks") or 0) + 1
+                job["idle_checks"] = idle_checks
+                needed = idle_confirmations(cfg)
+                if idle_checks < needed:
+                    save_job(cfg, job)
+                    acted.append(
+                        {
+                            "name": job["name"],
+                            "state": job["state"],
+                            "gate": verdict,
+                            "idle_checks": idle_checks,
+                            "idle_checks_needed": needed,
+                        }
+                    )
                     continue
             job = run_job(cfg, job)
             acted.append(job)
@@ -514,6 +545,7 @@ def job_summary(job: dict[str, object]) -> dict[str, object]:
         "cwd": job.get("cwd"),
         "last_gate": job.get("last_gate"),
         "last_gate_at": iso(job.get("last_gate_at")),  # type: ignore[arg-type]
+        "idle_checks": job.get("idle_checks", 0),
         "result": job.get("result"),
     }
 
@@ -620,6 +652,7 @@ def cmd_add(cfg: dict[str, str], reporter: Reporter, source: str) -> int:
         "pid": None,
         "last_gate": None,
         "last_gate_at": None,
+        "idle_checks": 0,
         "result": None,
     }
     save_job(cfg, job)

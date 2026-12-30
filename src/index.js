@@ -40,6 +40,14 @@ function log(level, message) {
 function describeGate(verdict) {
 	if (!verdict || typeof verdict !== "object") return String(verdict)
 	if (verdict.state === "unknown") return `gate unknown: ${verdict.error ?? "no reason given"}`
+	if (verdict.mode === "api" || verdict.active_source === "api") {
+		const jobs = verdict.jobs_source === "disabled" ? "disabled" : (verdict.active_jobs ?? "?")
+		return (
+			`gate ${verdict.state}: active sessions=${verdict.active_sessions ?? "?"} ` +
+			`active jobs=${jobs} quiet=${verdict.quiet_s ?? "?"}s ` +
+			`(needs ${verdict.quiet_needed_s ?? "?"}s) clients=${verdict.clients ?? "?"}`
+		)
+	}
 	return (
 		`gate ${verdict.state}: live turns=${verdict.live_turns ?? "?"} stalled=${verdict.stalled ?? "?"} ` +
 		`quiet=${verdict.quiet_s ?? "?"}s (needs ${verdict.quiet_needed_s ?? "?"}s) clients=${verdict.clients ?? "?"}`
@@ -115,8 +123,9 @@ export default Plugin.define({
 					name: "check",
 					description:
 						"Report whether the opencode agent is idle right now (the gate deferred jobs wait for): " +
-						"{state: 'idle'|'busy'|'unknown', live_turns, stalled, quiet_s, quiet_needed_s, clients}. " +
-						"Use it to explain why a deferred job is still pending.",
+						"{state: 'idle'|'busy'|'unknown', mode: 'api'|'db', active_sessions, active_jobs, " +
+						"active_source, jobs_source, quiet_s, quiet_needed_s, clients; legacy DB mode also has " +
+						"live_turns and stalled}. Use it to explain why a deferred job is still pending.",
 					input: { type: "object", properties: {}, additionalProperties: false },
 					options: { namespace: NAMESPACE, codemode: true },
 					execute: async (_input, context) => {
